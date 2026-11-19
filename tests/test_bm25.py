@@ -1,3 +1,5 @@
+import pytest
+
 from recipes.bm25 import BM25Index
 
 
@@ -97,3 +99,42 @@ def test_stopwords_do_not_count_as_overlap():
     # Only stopwords in common with chunk "a": no match at all.
     assert index.search("what is the", k=2) == []
     assert [r.chunk_id for r in index.search("what is the decoder", k=2)] == ["b"]
+
+
+RM3_TEXTS = {
+    "a": "speculative decoding uses a draft model to propose tokens",
+    "b": "speculative decoding verifies draft tokens with the target model",
+    "c": "a draft model proposes tokens that the target model accepts",
+    "d": "image classification with convolutional networks",
+}
+
+
+def _rm3_index():
+    index = BM25Index()
+    index.build(chunk_ids=list(RM3_TEXTS), texts=list(RM3_TEXTS.values()))
+    return index
+
+
+def test_expansion_terms_come_from_feedback_chunks_and_exclude_the_query():
+    terms = _rm3_index().expansion_terms("speculative decoding", fb_docs=2, fb_terms=3)
+    assert len(terms) == 3
+    assert sum(terms.values()) == pytest.approx(1.0)
+    assert not {"speculative", "decoding"} & set(terms)
+    # "draft" and "tokens" appear in both feedback chunks, so they lead.
+    assert {"draft", "tokens"} <= set(terms)
+    assert "image" not in terms
+
+
+def test_rm3_reaches_a_chunk_that_shares_no_query_term():
+    index = _rm3_index()
+    # Chunk "c" never says "speculative" or "decoding"; plain BM25 cannot find it.
+    assert "c" not in [r.chunk_id for r in index.search("speculative decoding", k=4)]
+    found = [r.chunk_id for r in index.search_rm3("speculative decoding", k=4, fb_docs=2)]
+    assert found[:2] == ["a", "b"] or found[:2] == ["b", "a"]
+    assert "c" in found and "d" not in found
+
+
+def test_rm3_with_no_first_pass_match_returns_nothing():
+    index = _rm3_index()
+    assert index.expansion_terms("quantum chemistry") == {}
+    assert index.search_rm3("quantum chemistry") == []

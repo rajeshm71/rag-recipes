@@ -8,9 +8,10 @@ the one-time model download, reproducible on any machine:
     uv run python evals/retrieval_leaderboard.py --pool pool.jsonl          # also dump each question's candidate chunks
 
 Rows: naive dense, BM25, hybrid (RRF), BM25 + cross-encoder rerank,
-hybrid + rerank, and hybrid + rerank over chunks indexed with their paper
+hybrid + rerank, hybrid + rerank over chunks indexed with their paper
 title and section in front (contextual chunk headers), and BM25 with
-stopwords dropped and plurals folded. Metrics: hit@3, hit@10, MRR, recall@10 (fraction of a
+stopwords dropped and plurals folded, alone and with RM3 query expansion.
+Metrics: hit@3, hit@10, MRR, recall@10 (fraction of a
 question's evidence found in the top 10; see evals.metrics.recall_at_k),
 each with a 95% bootstrap CI,
 plus each row's paired MRR difference from the top row and p50 latency.
@@ -185,11 +186,21 @@ def bm25_normalized(s: SharedIndexes) -> Retriever:
     return lambda q, k: [r.chunk_id for r in index.search(q, k)]
 
 
+def bm25_rm3(s: SharedIndexes) -> Retriever:
+    """Normalized BM25 with RM3 query expansion at its usual settings
+    (10 feedback chunks, 10 expansion terms, original query weight 0.5)."""
+    index = BM25Index(stopwords=STOPWORDS, fold_plurals=True)
+    chunk_ids = list(s.corpus_by_id)
+    index.build(chunk_ids, [s.corpus_by_id[cid]["text"] for cid in chunk_ids])
+    return lambda q, k: [r.chunk_id for r in index.search_rm3(q, k)]
+
+
 # The leaderboard's rows, in table order before ranking. Adding a row is one entry here.
 PATTERNS = (
     Pattern("01_naive_dense", lambda s: s.dense),
     Pattern("02_bm25", lambda s: s.bm25_search),
     Pattern("02_bm25_normalized", bm25_normalized),
+    Pattern("02_bm25_rm3", bm25_rm3),
     Pattern("03_hybrid_rrf", lambda s: s.hybrid),
     Pattern("04_bm25_rerank", lambda s: lambda q, k: s.rerank(q, s.bm25_search(q, CANDIDATES), k)),
     Pattern("03+04_hybrid_rerank", lambda s: lambda q, k: s.rerank(q, s.hybrid(q, CANDIDATES), k)),

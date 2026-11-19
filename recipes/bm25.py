@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -82,6 +83,7 @@ class BM25Index:
             raise ValueError("chunk_ids and texts must be the same length")
         self._chunk_ids = list(chunk_ids)
         tokenized = [self._tokens(t) for t in texts]
+        self._tokenized = tokenized
         self._token_sets = [set(tokens) for tokens in tokenized]
         self._bm25 = BM25Okapi(tokenized)
 
@@ -99,18 +101,60 @@ class BM25Index:
         if self._bm25 is None:
             raise RuntimeError("BM25Index.build() must be called before search()")
         query_tokens = self._tokens(query)
-        query_set = set(query_tokens)
-        scores = self._bm25.get_scores(query_tokens)
+        return self._ranked(self._bm25.get_scores(query_tokens), set(query_tokens), k)
+
+    def _ranked(self, scores, terms: set[str], k: int) -> list[BM25Result]:
+        """Top-k of `scores` among the chunks sharing a term with `terms`."""
         ranked = sorted(
             (
                 (cid, float(s))
                 for cid, s, tokens in zip(self._chunk_ids, scores, self._token_sets)
-                if tokens & query_set
+                if tokens & terms
             ),
             key=lambda pair: pair[1],
             reverse=True,
         )
         return [BM25Result(chunk_id=cid, score=s) for cid, s in ranked[:k]]
+
+    def expansion_terms(self, query: str, fb_docs: int = 10, fb_terms: int = 10) -> dict[str, float]:
+        """RM3's relevance model: the `fb_terms` terms most probable in the
+        top `fb_docs` chunks for `query`, weighting each chunk's term
+        frequencies by its BM25 score. Query terms are excluded; weights sum
+        to 1 (empty if the first pass finds nothing)."""
+        top = self.search(query, fb_docs)
+        if not top:
+            return {}
+        positive = [max(r.score, 0.0) for r in top]
+        total = sum(positive)
+        doc_weights = [p / total for p in positive] if total > 0 else [1.0 / len(top)] * len(top)
+        position = {cid: i for i, cid in enumerate(self._chunk_ids)}
+        query_terms = set(self._tokens(query))
+        model: dict[str, float] = {}
+        for r, weight in zip(top, doc_weights):
+            tokens = self._tokenized[position[r.chunk_id]]
+            for term in set(tokens) - query_terms:
+                model[term] = model.get(term, 0.0) + weight * tokens.count(term) / len(tokens)
+        best = sorted(model.items(), key=lambda item: (-item[1], item[0]))[:fb_terms]
+        norm = sum(w for _, w in best)
+        return {term: w / norm for term, w in best} if norm > 0 else {}
+
+    def search_rm3(
+        self, query: str, k: int = 5, fb_docs: int = 10, fb_terms: int = 10, original_weight: float = 0.5
+    ) -> list[BM25Result]:
+        """BM25 with RM3 pseudo-relevance feedback: score chunks against the
+        query (`original_weight`, spread evenly over its terms) plus the
+        expansion terms from the first pass (the rest, by their weights).
+        Defaults are the usual RM3 settings: 10 chunks, 10 terms, 0.5."""
+        if self._bm25 is None:
+            raise RuntimeError("BM25Index.build() must be called before search_rm3()")
+        query_tokens = self._tokens(query)
+        if not query_tokens:
+            return []
+        weights = {t: original_weight * n / len(query_tokens) for t, n in Counter(query_tokens).items()}
+        for term, w in self.expansion_terms(query, fb_docs, fb_terms).items():
+            weights[term] = weights.get(term, 0.0) + (1 - original_weight) * w
+        scores = sum(w * self._bm25.get_scores([t]) for t, w in weights.items())
+        return self._ranked(scores, set(weights), k)
 
 
 GENERATION_MODEL = "gpt-4.1-mini-2025-04-14"
