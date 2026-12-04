@@ -54,6 +54,8 @@ def test_every_pattern_row_is_scored():
         "04_bm25_rerank",
         "03+04_hybrid_rerank",
         "03+04_hybrid_rerank_headers",
+        "03+04_hybrid_rerank_minilm_l6",
+        "03+04_hybrid_rerank_bge_base",
     ]
     row = score("02_bm25", retrievers["02_bm25"], QA)
     # BM25 ranks c1 first for q1 and c2 first for q2; c4 shares no terms
@@ -372,3 +374,23 @@ def test_headers_row_reranks_plain_text_and_shares_scores_with_hybrid_rerank():
     # Both rows see the whole two-chunk corpus, so the headers row reuses every score.
     assert len(counting.scored_pairs) == scored_before == len(TITLED)
     assert not any(text.startswith("Paper:") for text in seen_texts)
+
+
+def test_rows_with_their_own_cross_encoder_get_it_from_the_factory():
+    built: list[tuple[str, int]] = []
+    own = _CountingReranker()
+
+    def reranker_for(name, max_length):
+        built.append((name, max_length))
+        return own
+
+    shared = _CountingReranker()
+    retrievers = build_retrievers(CORPUS, MockEmbedder(), shared, "mock", reranker_for=reranker_for)
+    question = QA[0]["question"]
+
+    retrievers["03+04_hybrid_rerank"](question, 3)
+    retrievers["03+04_hybrid_rerank_minilm_l6"](question, 3)
+
+    assert built == [("cross-encoder/ms-marco-MiniLM-L6-v2", 512), ("BAAI/bge-reranker-base", 512)]
+    # Each cross-encoder scores the whole candidate list itself: no reuse across models.
+    assert len(shared.scored_pairs) == len(own.scored_pairs) == len(CORPUS)
