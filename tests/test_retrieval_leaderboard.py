@@ -394,3 +394,38 @@ def test_rows_with_their_own_cross_encoder_get_it_from_the_factory():
     assert built == [("cross-encoder/ms-marco-MiniLM-L6-v2", 512), ("BAAI/bge-reranker-base", 512)]
     # Each cross-encoder scores the whole candidate list itself: no reuse across models.
     assert len(shared.scored_pairs) == len(own.scored_pairs) == len(CORPUS)
+
+
+def test_every_real_model_is_built_on_cpu(tmp_path, monkeypatch):
+    import evals.retrieval_leaderboard as lb
+
+    devices: list[tuple[str, str | None]] = []
+
+    class FakeEmbedder:
+        def __init__(self, model_name, device=None):
+            devices.append((model_name, device))
+
+        def embed(self, texts, model):
+            return MockEmbedder().embed(texts, model)
+
+    class FakeCrossEncoder:
+        def __init__(self, model_name="main", max_length=512, device=None):
+            devices.append((model_name, device))
+
+        def rerank(self, query, candidates, top_k):
+            return MockReranker().rerank(query, candidates, top_k)
+
+    monkeypatch.delenv("RAG_RECIPES_LLM", raising=False)
+    monkeypatch.setattr(lb, "LocalEmbedder", FakeEmbedder)
+    monkeypatch.setattr(lb, "CrossEncoderReranker", FakeCrossEncoder)
+    corpus_path = tmp_path / "corpus.jsonl"
+    qa_path = tmp_path / "qa.jsonl"
+    corpus_path.write_text("\n".join(json.dumps(c) for c in CORPUS.values()) + "\n", encoding="utf-8")
+    qa_path.write_text("\n".join(json.dumps(q) for q in QA) + "\n", encoding="utf-8")
+
+    md, _ = run(corpus_path, qa_path)
+
+    # The embedder, the main cross-encoder, and both smaller ones.
+    assert len(devices) == 4
+    assert {device for _, device in devices} == {"cpu"}
+    assert "All models run on CPU." in md

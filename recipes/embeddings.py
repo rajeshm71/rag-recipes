@@ -171,10 +171,12 @@ class LocalEmbedder:
     zero-API-key precedent.
     """
 
-    def __init__(self, model_name: str = "BAAI/bge-large-en-v1.5") -> None:
+    def __init__(self, model_name: str = "BAAI/bge-large-en-v1.5", device: str | None = None) -> None:
+        """`device` ("cpu", "cuda", ...) defaults to sentence-transformers'
+        choice: a GPU when one is available."""
         from sentence_transformers import SentenceTransformer
 
-        self._model = SentenceTransformer(model_name)
+        self._model = SentenceTransformer(model_name, device=device)
 
     def embed(self, texts: list[str], model: str) -> EmbeddingResponse:
         start = time.perf_counter()

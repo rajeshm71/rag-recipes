@@ -21,7 +21,8 @@ tables are written to the output file and to their own marker blocks in
 the README. Latency depends on hardware and is excluded from --check.
 
 Models: BAAI/bge-small-en-v1.5 embeddings (local, 33M parameters) and
-BAAI/bge-reranker-v2-m3 (local). RAG_RECIPES_LLM=mock swaps both for the
+BAAI/bge-reranker-v2-m3 (local), always on CPU so the table reproduces
+exactly on any machine, including CI. RAG_RECIPES_LLM=mock swaps both for the
 hash-based mock backends so the script itself can run in a unit test.
 """
 
@@ -56,6 +57,10 @@ from recipes.hybrid import rrf_fuse
 from recipes.rerank import CrossEncoderReranker, MockReranker, Reranker
 
 LOCAL_EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
+# Every model runs on CPU, whatever the machine. GPU and CPU scores differ in the
+# last digits, enough to swap near-tied chunks, so a table made on a GPU would not
+# match the CPU-only CI check; p50_ms is then CPU latency too.
+DEVICE = "cpu"
 CANDIDATES = 20
 DEFAULT_OUTPUT = ROOT / "outputs" / "retrieval_leaderboard.md"
 README = ROOT / "README.md"
@@ -320,7 +325,8 @@ def render(rows: list[Row], n_questions: int, n_chunks: int, embedding_model: st
         "",
         (
             f"{n_questions} questions, {n_chunks} chunks, k=10. Embeddings: `{embedding_model}`. "
-            f"Reranker: `{reranker_model}` unless the row names another. Ranked by MRR, then recall@10, then hit@3. "
+            f"Reranker: `{reranker_model}` unless the row names another. All models run on CPU. "
+            "Ranked by MRR, then recall@10, then hit@3. "
             "95% bootstrap confidence intervals (1000 resamples, seed 42). mrr_vs_top is each "
             "row's MRR minus the top row's, bootstrapped over per-question differences; "
             '"(tie)" marks an interval that contains 0.'
@@ -457,13 +463,13 @@ def run(
 ) -> tuple[str, list[Row]]:
     mock = os.environ.get("RAG_RECIPES_LLM", "openai").lower() == "mock"
     if embedder is None:
-        embedder = MockEmbedder() if mock else LocalEmbedder(LOCAL_EMBEDDING_MODEL)
+        embedder = MockEmbedder() if mock else LocalEmbedder(LOCAL_EMBEDDING_MODEL, device=DEVICE)
     if reranker is None:
-        reranker = MockReranker() if mock else CrossEncoderReranker()
+        reranker = MockReranker() if mock else CrossEncoderReranker(device=DEVICE)
     if isinstance(reranker, MockReranker):
         reranker_for = lambda _name, _max_length: MockReranker()
     else:
-        reranker_for = lambda name, max_length: CrossEncoderReranker(name, max_length=max_length)
+        reranker_for = lambda name, max_length: CrossEncoderReranker(name, max_length=max_length, device=DEVICE)
     embedding_model = "mock" if isinstance(embedder, MockEmbedder) else LOCAL_EMBEDDING_MODEL
     reranker_model = "mock" if isinstance(reranker, MockReranker) else "BAAI/bge-reranker-v2-m3"
 

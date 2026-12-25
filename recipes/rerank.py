@@ -44,10 +44,14 @@ class CrossEncoderReranker:
     only test runs never need it importable (same convention as OpenAILLM).
     """
 
-    def __init__(self, model_name: str = RERANKER_MODEL, max_length: int = RERANKER_MAX_LENGTH) -> None:
+    def __init__(
+        self, model_name: str = RERANKER_MODEL, max_length: int = RERANKER_MAX_LENGTH, device: str | None = None
+    ) -> None:
+        """`device` ("cpu", "cuda", ...) defaults to sentence-transformers'
+        choice: a GPU when one is available."""
         from sentence_transformers import CrossEncoder
 
-        self._model = CrossEncoder(model_name, max_length=max_length)
+        self._model = CrossEncoder(model_name, max_length=max_length, device=device)
 
     def rerank(
         self, query: str, candidates: list[tuple[str, str]], top_k: int
