@@ -10,7 +10,8 @@ the one-time model download, reproducible on any machine:
 Rows: naive dense, BM25, hybrid (RRF), BM25 + cross-encoder rerank,
 hybrid + rerank, hybrid + rerank over chunks indexed with their paper
 title and section in front (contextual chunk headers), hybrid + rerank
-with two smaller cross-encoders, and BM25 with stopwords dropped and
+with two smaller cross-encoders, dense and hybrid + rerank with the
+larger bge-base-en-v1.5 embedder, and BM25 with stopwords dropped and
 plurals folded, alone and with RM3 query expansion.
 Metrics: hit@3, hit@10, MRR, recall@10 (fraction of a
 question's evidence found in the top 10; see evals.metrics.recall_at_k),
@@ -74,6 +75,8 @@ CATEGORY_ORDER = ("keyword", "paraphrase", "multi_hop", "filter")
 Retriever = Callable[[str, int], list[str]]
 # Builds a cross-encoder from a model name and its maximum input length.
 RerankerFactory = Callable[[str, int], Reranker]
+# Builds an embedder from a model name.
+EmbedderFactory = Callable[[str], Embedder]
 
 
 @dataclass
@@ -131,8 +134,8 @@ class SharedIndexes:
     """What every row can build on: the dense and BM25 indexes over the chunk
     text, and the shared cross-encoder score cache. Built once per run; a row
     that needs an index over different text builds its own from
-    `corpus_by_id`, and a row that needs another cross-encoder gets one from
-    `reranker_for`."""
+    `corpus_by_id`, and a row that needs another cross-encoder or embedder
+    gets one from `reranker_for` or `embedder_for`."""
 
     def __init__(
         self,
@@ -141,12 +144,15 @@ class SharedIndexes:
         embedding_model: str,
         pair_cache: PairScoreCache,
         reranker_for: RerankerFactory | None = None,
+        embedder_for: EmbedderFactory | None = None,
     ) -> None:
         self.corpus_by_id = corpus_by_id
         self.embedder = embedder
         self.embedding_model = embedding_model
         self.pair_cache = pair_cache
         self.reranker_for = reranker_for
+        self.embedder_for = embedder_for
+        self._by_embedder: dict[str, SharedIndexes] = {}
         chunk_ids = list(corpus_by_id.keys())
         self.store = build_dense_index(corpus_by_id, embedder, embedding_model)
         self.bm25 = BM25Index()
@@ -163,6 +169,21 @@ class SharedIndexes:
 
     def rerank(self, q: str, candidates: list[str], k: int) -> list[str]:
         return self.pair_cache.rerank(q, candidates, k)
+
+    def hybrid_rerank(self, q: str, k: int) -> list[str]:
+        return self.rerank(q, self.hybrid(q, CANDIDATES), k)
+
+    def with_embedder(self, model_name: str) -> SharedIndexes:
+        """The same indexes with the dense one built by another embedder;
+        BM25 and the cross-encoder score cache are shared. Built once per
+        model, however many rows use it."""
+        if model_name not in self._by_embedder:
+            if self.embedder_for is None:
+                raise ValueError(f"no embedder factory to build {model_name}")
+            self._by_embedder[model_name] = SharedIndexes(
+                self.corpus_by_id, self.embedder_for(model_name), model_name, self.pair_cache
+            )
+        return self._by_embedder[model_name]
 
 
 @dataclass(frozen=True)
@@ -236,6 +257,10 @@ PATTERNS = (
     # Smaller cross-encoders for the quality/latency trade-off; both take at most 512 tokens.
     Pattern("03+04_hybrid_rerank_minilm_l6", hybrid_rerank_with("cross-encoder/ms-marco-MiniLM-L6-v2", 512)),
     Pattern("03+04_hybrid_rerank_bge_base", hybrid_rerank_with("BAAI/bge-reranker-base", 512)),
+    # A larger embedder (bge-base-en-v1.5, 110M parameters, vs bge-small's 33M): dense alone, and
+    # hybrid + the main rerank, whose scores are shared with the other bge-reranker-v2-m3 rows.
+    Pattern("01_naive_dense_embed_bge_base", lambda s: s.with_embedder("BAAI/bge-base-en-v1.5").dense),
+    Pattern("03+04_hybrid_rerank_embed_bge_base", lambda s: s.with_embedder("BAAI/bge-base-en-v1.5").hybrid_rerank),
 )
 
 
@@ -247,16 +272,19 @@ def build_retrievers(
     pair_cache: PairScoreCache | None = None,
     patterns: tuple[Pattern, ...] = PATTERNS,
     reranker_for: RerankerFactory | None = None,
+    embedder_for: EmbedderFactory | None = None,
 ) -> dict[str, Retriever]:
-    """One retriever per pattern. `reranker_for` builds the cross-encoders
-    of rows that name their own; by default they reuse `reranker`."""
+    """One retriever per pattern. `reranker_for` and `embedder_for` build
+    the models of rows that name their own; by default they reuse `reranker`
+    and `embedder`."""
     names = [p.name for p in patterns]
     duplicates = sorted({n for n in names if names.count(n) > 1})
     if duplicates:
         raise ValueError(f"duplicate pattern names: {duplicates}")
     pair_cache = pair_cache or PairScoreCache(reranker, corpus_by_id)
     reranker_for = reranker_for or (lambda _name, _max_length: reranker)
-    shared = SharedIndexes(corpus_by_id, embedder, embedding_model, pair_cache, reranker_for)
+    embedder_for = embedder_for or (lambda _name: embedder)
+    shared = SharedIndexes(corpus_by_id, embedder, embedding_model, pair_cache, reranker_for, embedder_for)
     return {p.name: p.build(shared) for p in patterns}
 
 
@@ -318,14 +346,22 @@ def _vs_top(row: Row, top: Row) -> str:
     return f"{ci.mean:+.3f} [{ci.lower:+.3f}, {ci.upper:+.3f}]{tie}"
 
 
-def render(rows: list[Row], n_questions: int, n_chunks: int, embedding_model: str, reranker_model: str) -> str:
+def render(
+    rows: list[Row],
+    n_questions: int,
+    n_chunks: int,
+    embedding_model: str,
+    reranker_model: str,
+    device: str = DEVICE,
+) -> str:
     ranked = sorted(rows, key=lambda r: (r.mrr.mean, r.recall_at_10.mean, r.hit_at_3.mean), reverse=True)
     lines = [
         "# Retrieval leaderboard",
         "",
         (
             f"{n_questions} questions, {n_chunks} chunks, k=10. Embeddings: `{embedding_model}`. "
-            f"Reranker: `{reranker_model}` unless the row names another. All models run on CPU. "
+            f"Reranker: `{reranker_model}` unless the row names another. "
+            f"All models run on {device.upper() if device == 'cpu' else device}. "
             "Ranked by MRR, then recall@10, then hit@3. "
             "95% bootstrap confidence intervals (1000 resamples, seed 42). mrr_vs_top is each "
             "row's MRR minus the top row's, bootstrapped over per-question differences; "
@@ -460,29 +496,38 @@ def run(
     reranker: Reranker | None = None,
     pool_path: Path | None = None,
     patterns: tuple[Pattern, ...] = PATTERNS,
+    device: str = DEVICE,
 ) -> tuple[str, list[Row]]:
+    """`device` is for quick local experiments on a GPU; the committed
+    tables are made with the default, as CI checks them."""
     mock = os.environ.get("RAG_RECIPES_LLM", "openai").lower() == "mock"
     if embedder is None:
-        embedder = MockEmbedder() if mock else LocalEmbedder(LOCAL_EMBEDDING_MODEL, device=DEVICE)
+        embedder = MockEmbedder() if mock else LocalEmbedder(LOCAL_EMBEDDING_MODEL, device=device)
     if reranker is None:
-        reranker = MockReranker() if mock else CrossEncoderReranker(device=DEVICE)
+        reranker = MockReranker() if mock else CrossEncoderReranker(device=device)
     if isinstance(reranker, MockReranker):
         reranker_for = lambda _name, _max_length: MockReranker()
     else:
-        reranker_for = lambda name, max_length: CrossEncoderReranker(name, max_length=max_length, device=DEVICE)
+        reranker_for = lambda name, max_length: CrossEncoderReranker(name, max_length=max_length, device=device)
+    if isinstance(embedder, MockEmbedder):
+        embedder_for = lambda _name: MockEmbedder()
+    else:
+        embedder_for = lambda name: LocalEmbedder(name, device=device)
     embedding_model = "mock" if isinstance(embedder, MockEmbedder) else LOCAL_EMBEDDING_MODEL
     reranker_model = "mock" if isinstance(reranker, MockReranker) else "BAAI/bge-reranker-v2-m3"
 
     corpus_by_id = load_corpus_by_id(corpus_path)
     qa_set = load_qa_set(qa_path)
     pair_cache = PairScoreCache(reranker, corpus_by_id)
-    retrievers = build_retrievers(corpus_by_id, embedder, reranker, embedding_model, pair_cache, patterns, reranker_for)
+    retrievers = build_retrievers(
+        corpus_by_id, embedder, reranker, embedding_model, pair_cache, patterns, reranker_for, embedder_for
+    )
     rows = [
         score(name, fn, qa_set, extra_latency_ms=pair_cache.take_reused_ms) for name, fn in retrievers.items()
     ]
     if pool_path is not None:
         write_pool(pool_path, candidate_pool(retrievers, qa_set, corpus_by_id))
-    return render(rows, len(qa_set), len(corpus_by_id), embedding_model, reranker_model), rows
+    return render(rows, len(qa_set), len(corpus_by_id), embedding_model, reranker_model, device), rows
 
 
 def candidate_pool(

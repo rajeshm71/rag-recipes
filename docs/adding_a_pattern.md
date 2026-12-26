@@ -149,7 +149,8 @@ factory entry, matching the existing 10 entries' shape).
 If the pattern's retrieval step needs no LLM, also give it a row on the retrieval leaderboard by
 adding one `Pattern` to `PATTERNS` in `evals/retrieval_leaderboard.py`. A row is a name and a
 function that receives the shared indexes (`SharedIndexes`: `dense`, `bm25_search`, `hybrid`,
-`rerank`, and `corpus_by_id` for building an index of your own) and returns
+`rerank`, `hybrid_rerank`, `with_embedder(model)` for the same indexes with another embedder, and
+`corpus_by_id` for building an index of your own) and returns
 `retrieve(question, k) -> list[chunk_id]`:
 
 ```python

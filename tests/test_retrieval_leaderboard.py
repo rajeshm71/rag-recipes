@@ -56,6 +56,8 @@ def test_every_pattern_row_is_scored():
         "03+04_hybrid_rerank_headers",
         "03+04_hybrid_rerank_minilm_l6",
         "03+04_hybrid_rerank_bge_base",
+        "01_naive_dense_embed_bge_base",
+        "03+04_hybrid_rerank_embed_bge_base",
     ]
     row = score("02_bm25", retrievers["02_bm25"], QA)
     # BM25 ranks c1 first for q1 and c2 first for q2; c4 shares no terms
@@ -425,7 +427,31 @@ def test_every_real_model_is_built_on_cpu(tmp_path, monkeypatch):
 
     md, _ = run(corpus_path, qa_path)
 
-    # The embedder, the main cross-encoder, and both smaller ones.
-    assert len(devices) == 4
+    # The main embedder and the larger one (built once for its two rows),
+    # the main cross-encoder, and both smaller ones.
+    assert sorted(name for name, _ in devices) == sorted(
+        [lb.LOCAL_EMBEDDING_MODEL, "BAAI/bge-base-en-v1.5", "main", "cross-encoder/ms-marco-MiniLM-L6-v2",
+         "BAAI/bge-reranker-base"]
+    )
     assert {device for _, device in devices} == {"cpu"}
     assert "All models run on CPU." in md
+
+
+def test_rows_with_another_embedder_share_one_index_and_the_main_rerank():
+    built: list[str] = []
+
+    def embedder_for(name):
+        built.append(name)
+        return MockEmbedder()
+
+    counting = _CountingReranker()
+    retrievers = build_retrievers(CORPUS, MockEmbedder(), counting, "mock", embedder_for=embedder_for)
+    question = QA[0]["question"]
+
+    retrievers["03+04_hybrid_rerank"](question, 3)
+    scored = len(counting.scored_pairs)
+    retrievers["03+04_hybrid_rerank_embed_bge_base"](question, 3)
+
+    assert built == ["BAAI/bge-base-en-v1.5"]
+    # Both rows rerank the whole four-chunk corpus, so every score is reused.
+    assert len(counting.scored_pairs) == scored == len(CORPUS)
